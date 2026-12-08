@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
 import argparse
 import html
+import http.cookiejar as cookiejar
 import json
-import os
 import re
 import sys
 import time
 import webbrowser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from urllib.request import HTTPCookieProcessor, Request, build_opener
-import http.cookiejar as cookiejar
 
 MOBILE_UA = (
-    "Mozilla/5.0 (Linux; Android 11; SM-G973U) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/120.0.0.0 Mobile Safari/537.36"
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) "
+    "Version/18.0 Mobile/15E148 Safari/604.1"
 )
 
 DEFAULT_HEADERS = {
@@ -29,15 +28,72 @@ DEFAULT_HEADERS = {
 
 COOKIE_JAR = cookiejar.CookieJar()
 OPENER = build_opener(HTTPCookieProcessor(COOKIE_JAR))
+SESSION_TTWID = None
+
+
+def is_douyin_page_host(url):
+    return bool(re.match(r"^https?://([^/]+\.)?(?:iesdouyin|douyin)\.com(?:/|$)", url or "", re.I))
+
+
+def capture_ttwid(resp_headers):
+    global SESSION_TTWID
+    if resp_headers is not None:
+        set_cookies = resp_headers.get_all("Set-Cookie") or []
+        for header in set_cookies:
+            m = re.search(r"(?:^|[;,\s])ttwid=([^;\s,]+)", header)
+            if m:
+                SESSION_TTWID = m.group(1)
+                return SESSION_TTWID
+    for c in COOKIE_JAR:
+        if c.name == "ttwid" and c.value:
+            SESSION_TTWID = c.value
+            return SESSION_TTWID
+    return SESSION_TTWID
+
+
+def register_ttwid(timeout=10, force=False):
+    global SESSION_TTWID
+    if SESSION_TTWID and not force:
+        return SESSION_TTWID
+    payload = json.dumps(
+        {
+            "region": "cn",
+            "aid": 6383,
+            "needFid": False,
+            "service": "www.iesdouyin.com",
+            "migrate_info": {"ticket": "", "source": "node"},
+            "cbUrlProtocol": "https",
+            "union": True,
+        }
+    ).encode("utf-8")
+    req = Request(
+        "https://ttwid.bytedance.com/ttwid/union/register/",
+        data=payload,
+        headers={
+            "User-Agent": MOBILE_UA,
+            "Content-Type": "application/json",
+            "Accept": "application/json,text/plain,*/*",
+        },
+    )
+    try:
+        with OPENER.open(req, timeout=timeout) as resp:
+            resp.read()
+            capture_ttwid(resp.headers)
+    except Exception:
+        pass
+    return SESSION_TTWID
 
 
 def http_get(url, timeout=15, headers=None):
     req_headers = dict(DEFAULT_HEADERS)
     if headers:
         req_headers.update(headers)
+    if SESSION_TTWID and is_douyin_page_host(url) and not any(k.lower() == "cookie" for k in req_headers):
+        req_headers["Cookie"] = f"ttwid={SESSION_TTWID}"
     req = Request(url, headers=req_headers)
     with OPENER.open(req, timeout=timeout) as resp:
         data = resp.read()
+        capture_ttwid(resp.headers)
         return resp.geturl(), resp.getcode(), resp.headers, data
 
 
@@ -63,20 +119,51 @@ def clean_url(url):
     return url
 
 
+def is_likely_douyin_page_url(url):
+    if not url or not is_douyin_page_host(url):
+        return False
+    if re.search(r"\.(?:ico|css|js|png|jpe?g|gif|webp|svg|woff2?)(?:\?|$)", url, re.I):
+        return False
+    return bool(
+        re.search(r"/(?:share/)?(?:video|note|slides)/\d+|[?&](?:modal_id|aweme_id|item_id)=\d+", url, re.I)
+    )
+
+
 def extract_url_from_html(html_text):
     if not html_text:
         return None
     html_text = html.unescape(html_text)
-    # Common patterns: <a href="...">, meta refresh, or JS redirect.
     patterns = [
-        r'href="(https?://[^"]+)"',
+        r'<a\b[^>]*\bhref=["\'](https?://[^"\']+)["\']',
         r"url=\s*(https?://[^\"'>\s]+)",
         r"location\.href\s*=\s*['\"](https?://[^'\"]+)",
     ]
     for pat in patterns:
-        m = re.search(pat, html_text, re.IGNORECASE)
-        if m:
-            return clean_url(m.group(1))
+        for m in re.finditer(pat, html_text, re.IGNORECASE):
+            candidate = clean_url(m.group(1))
+            if is_likely_douyin_page_url(candidate):
+                return candidate
+    return None
+
+
+def extract_aweme_id(url, html_text=None):
+    if url:
+        patterns = [
+            r"/(?:share/)?(?:video|note|slides)/(\d+)",
+            r"[?&](?:modal_id|aweme_id|item_id)=(\d+)",
+        ]
+        for pat in patterns:
+            m = re.search(pat, url, re.I)
+            if m:
+                return m.group(1)
+    if html_text:
+        for pat in [
+            r'"(?:aweme_id|item_id|itemId|lastPath)"\s*:\s*"(\d{10,})"',
+            r"/(?:share/)?(?:video|note|slides)/(\d{10,})",
+        ]:
+            m = re.search(pat, html_text, re.I)
+            if m:
+                return m.group(1)
     return None
 
 
@@ -84,7 +171,9 @@ def resolve_share_url(url, timeout=15):
     final_url, _, _, data = http_get(url, timeout=timeout)
     html_text = data.decode("utf-8", "ignore")
 
-    # If the response contains a redirect URL in HTML, prefer it.
+    if extract_aweme_id(final_url):
+        return final_url, html_text
+
     redirect_url = extract_url_from_html(html_text)
     if redirect_url:
         return redirect_url, html_text
@@ -92,29 +181,10 @@ def resolve_share_url(url, timeout=15):
     return final_url, html_text
 
 
-def extract_aweme_id(url, html_text=None):
-    patterns = [
-        r"/video/(\d+)",
-        r"/share/video/(\d+)",
-        r"aweme_id=(\d+)",
-        r"item_id=(\d+)",
-    ]
-    for pat in patterns:
-        m = re.search(pat, url)
-        if m:
-            return m.group(1)
-    if html_text:
-        for pat in [r'"aweme_id"\s*:\s*"(\d+)"', r'"item_id"\s*:\s*"(\d+)"']:
-            m = re.search(pat, html_text)
-            if m:
-                return m.group(1)
-    return None
-
-
 def parse_json_script(html_text, script_id):
     if not html_text:
         return None
-    m = re.search(rf'id="{re.escape(script_id)}"[^>]*>(.*?)</script>', html_text, re.S)
+    m = re.search(rf'id=["\']{re.escape(script_id)}["\'][^>]*>(.*?)</script>', html_text, re.S | re.I)
     if not m:
         return None
     raw = m.group(1).strip()
@@ -178,10 +248,15 @@ def is_video_url(url):
         return False
     if not url.startswith("http"):
         return False
-    # Heuristics for Douyin video URLs.
+    if re.search(r"\.(?:jpe?g|png|gif|webp|heic|svg|ico|css|js|mp3|m4a)(?:\?|$)", url, re.I):
+        return False
+    if "douyinpic.com" in url or "douyinstatic.com" in url:
+        return False
     if "aweme" in url and ("play" in url or "playwm" in url):
         return True
-    if url.endswith(".mp4"):
+    if "douyinvod.com" in url or "zjcdn.com" in url:
+        return True
+    if re.search(r"\.mp4(?:\?|$)", url, re.I):
         return True
     return False
 
@@ -190,16 +265,11 @@ def find_urls_in_json(obj, found=None):
     if found is None:
         found = []
     if isinstance(obj, dict):
-        # Direct url_list or urlList
-        if "url_list" in obj and isinstance(obj["url_list"], list):
-            for u in obj["url_list"]:
-                if is_video_url(u):
-                    found.append(u)
-        if "urlList" in obj and isinstance(obj["urlList"], list):
-            for u in obj["urlList"]:
-                if is_video_url(u):
-                    found.append(u)
-        # Common containers
+        for key in ("url_list", "urlList"):
+            if key in obj and isinstance(obj[key], list):
+                for u in obj[key]:
+                    if is_video_url(u):
+                        found.append(u)
         for v in obj.values():
             find_urls_in_json(v, found)
     elif isinstance(obj, list):
@@ -228,35 +298,44 @@ def find_title_in_json(obj):
     return None
 
 
-def extract_video_urls_from_html(html_text):
+def find_video_info_res(router_data):
+    if not isinstance(router_data, dict):
+        return None
+    if isinstance(router_data.get("videoInfoRes"), dict):
+        return router_data["videoInfoRes"]
+    loader = router_data.get("loaderData")
+    if isinstance(loader, dict):
+        for val in loader.values():
+            if isinstance(val, dict) and isinstance(val.get("videoInfoRes"), dict):
+                return val["videoInfoRes"]
+    return None
+
+
+def extract_urls_from_aweme_item(item):
     urls = []
+    if not isinstance(item, dict):
+        return urls
+    video = item.get("video")
+    if isinstance(video, dict):
+        def add_addr(addr):
+            if isinstance(addr, dict) and isinstance(addr.get("url_list"), list):
+                for u in addr["url_list"]:
+                    if isinstance(u, str) and u.startswith("http"):
+                        urls.append(u)
 
-    render_data = parse_json_script(html_text, "RENDER_DATA")
-    if render_data:
-        urls.extend(find_urls_in_json(render_data))
-
-    sigi_state = parse_json_script(html_text, "SIGI_STATE")
-    if sigi_state:
-        urls.extend(find_urls_in_json(sigi_state))
-
-    next_data = parse_json_script(html_text, "__NEXT_DATA__")
-    if next_data:
-        urls.extend(find_urls_in_json(next_data))
-
-    router_data = parse_json_var(html_text, "_ROUTER_DATA")
-    if router_data:
-        urls.extend(find_urls_in_json(router_data))
-
-    ssr_data = parse_json_var(html_text, "_SSR_DATA")
-    if ssr_data:
-        urls.extend(find_urls_in_json(ssr_data))
-
-    # Fallback: scan for direct video URLs in HTML
-    for m in re.findall(r"https?://[^\s'\"]+", html_text):
-        if is_video_url(m):
-            urls.append(clean_url(m))
-
-    # Deduplicate while preserving order
+        add_addr(video.get("play_addr"))
+        add_addr(video.get("play_addr_h264"))
+        bit_rate = video.get("bit_rate")
+        if isinstance(bit_rate, list):
+            for br in bit_rate:
+                if isinstance(br, dict):
+                    add_addr(br.get("play_addr"))
+        play_addr = video.get("play_addr")
+        uri = play_addr.get("uri") if isinstance(play_addr, dict) else None
+        if isinstance(uri, str) and uri.strip():
+            urls.append(
+                f"https://aweme.snssdk.com/aweme/v1/play/?video_id={quote(uri.strip())}&ratio=720p&line=0"
+            )
     seen = set()
     deduped = []
     for u in urls:
@@ -266,33 +345,80 @@ def extract_video_urls_from_html(html_text):
     return deduped
 
 
-def extract_title_from_html(html_text):
-    render_data = parse_json_script(html_text, "RENDER_DATA")
-    if render_data:
-        title = find_title_in_json(render_data)
-        if title:
-            return title
-    sigi_state = parse_json_script(html_text, "SIGI_STATE")
-    if sigi_state:
-        title = find_title_in_json(sigi_state)
-        if title:
-            return title
-    next_data = parse_json_script(html_text, "__NEXT_DATA__")
-    if next_data:
-        title = find_title_in_json(next_data)
-        if title:
-            return title
+def inspect_page_html(html_text):
+    result = {
+        "video_urls": [],
+        "title": None,
+        "has_video_info_res": False,
+        "filter_info": None,
+        "is_image_note": False,
+    }
+    if not html_text:
+        return result
+
     router_data = parse_json_var(html_text, "_ROUTER_DATA")
-    if router_data:
-        title = find_title_in_json(router_data)
-        if title:
-            return title
-    ssr_data = parse_json_var(html_text, "_SSR_DATA")
-    if ssr_data:
-        title = find_title_in_json(ssr_data)
-        if title:
-            return title
-    return None
+    video_info_res = find_video_info_res(router_data)
+    if video_info_res:
+        result["has_video_info_res"] = True
+        items = video_info_res.get("item_list") or []
+        if isinstance(items, list) and items:
+            item = items[0]
+            if isinstance(item, dict):
+                desc = item.get("desc")
+                if isinstance(desc, str) and desc.strip():
+                    result["title"] = desc.strip()
+                item_urls = extract_urls_from_aweme_item(item)
+                if item_urls:
+                    result["video_urls"] = item_urls
+                elif isinstance(item.get("images"), list) and item["images"]:
+                    result["is_image_note"] = True
+        else:
+            filter_list = video_info_res.get("filter_list") or []
+            if isinstance(filter_list, list) and filter_list:
+                f = filter_list[0] or {}
+                result["filter_info"] = {
+                    "reason": f.get("filter_reason"),
+                    "notice": f.get("notice"),
+                    "detail": f.get("detail_msg"),
+                }
+
+    if not result["video_urls"] and not result["filter_info"] and not result["is_image_note"]:
+        urls = []
+        blobs = [
+            parse_json_script(html_text, "RENDER_DATA"),
+            parse_json_script(html_text, "SIGI_STATE"),
+            parse_json_script(html_text, "__NEXT_DATA__"),
+            router_data,
+            parse_json_var(html_text, "_SSR_DATA"),
+        ]
+        for blob in blobs:
+            if not blob:
+                continue
+            if not result["title"]:
+                result["title"] = find_title_in_json(blob)
+            urls.extend(find_urls_in_json(blob))
+        for m in re.findall(r"https?://[^\s'\"]+", html_text):
+            if is_video_url(m):
+                urls.append(clean_url(m))
+        seen = set()
+        deduped = []
+        for u in urls:
+            if u not in seen:
+                seen.add(u)
+                deduped.append(u)
+        result["video_urls"] = deduped
+
+    if not result["title"] and router_data:
+        result["title"] = find_title_in_json(router_data)
+    return result
+
+
+def extract_video_urls_from_html(html_text):
+    return inspect_page_html(html_text)["video_urls"]
+
+
+def extract_title_from_html(html_text):
+    return inspect_page_html(html_text)["title"]
 
 
 def iteminfo_api(aweme_id, timeout=15):
@@ -311,12 +437,11 @@ def iteminfo_api(aweme_id, timeout=15):
 
 
 def expand_play_variants(url):
-    # Some sources disagree on whether play or playwm is watermarked, so try both.
     if "playwm" in url:
         return [url.replace("playwm", "play"), url]
     m = re.search(r"/play([/?])", url)
     if m:
-        alt = re.sub(r"/play([/?])", r"/playwm\\1", url, count=1)
+        alt = re.sub(r"/play([/?])", r"/playwm\1", url, count=1)
         return [url, alt]
     return [url]
 
@@ -331,7 +456,6 @@ def pick_video_urls(urls, prefer_no_watermark=True):
             ordered.extend(variants)
         else:
             ordered.extend(reversed(variants))
-    # Deduplicate while preserving order
     seen = set()
     deduped = []
     for u in ordered:
@@ -343,6 +467,7 @@ def pick_video_urls(urls, prefer_no_watermark=True):
 
 def safe_filename(name):
     name = re.sub(r"[\\/:*?\"<>|]+", "_", name)
+    name = re.sub(r"[\r\n]+", " ", name)
     name = name.strip().strip(".")
     return name or "douyin_video"
 
@@ -365,12 +490,20 @@ def download_with_fallback(urls, out_path, timeout=30, overwrite=False):
                     "Referer": "https://www.douyin.com/",
                 },
             )
-            with OPENER.open(req, timeout=timeout) as resp, open(tmp_path, "wb") as f:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    f.write(chunk)
+            with OPENER.open(req, timeout=timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                if any(t in ctype for t in ("text/html", "application/json", "text/plain")):
+                    raise RuntimeError(f"Video URL returned non-video Content-Type: {ctype}")
+                total = 0
+                with open(tmp_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        f.write(chunk)
+                if total == 0:
+                    raise RuntimeError("Empty response body from video CDN")
             tmp_path.replace(out_path)
             return url
         except Exception as exc:
@@ -389,12 +522,13 @@ def download_with_fallback(urls, out_path, timeout=30, overwrite=False):
 
 def build_candidate_pages(aweme_id, resolved_url):
     pages = []
-    if resolved_url:
+    # Trailing slash is important for iesdouyin.com SSR + ttwid handling.
+    if aweme_id:
+        pages.append(f"https://www.iesdouyin.com/share/video/{aweme_id}/")
+    if resolved_url and is_likely_douyin_page_url(resolved_url):
         pages.append(resolved_url)
     if aweme_id:
-        pages.append(f"https://www.iesdouyin.com/share/video/{aweme_id}")
         pages.append(f"https://www.douyin.com/video/{aweme_id}")
-    # Deduplicate
     seen = set()
     deduped = []
     for p in pages:
@@ -402,6 +536,17 @@ def build_candidate_pages(aweme_id, resolved_url):
             seen.add(p)
             deduped.append(p)
     return deduped
+
+
+def format_filter_error(filter_info):
+    parts = []
+    if filter_info.get("notice"):
+        parts.append(filter_info["notice"])
+    if filter_info.get("detail"):
+        parts.append(filter_info["detail"])
+    if not parts and filter_info.get("reason"):
+        parts.append(filter_info["reason"])
+    return " - ".join(parts) or "filtered"
 
 
 def main():
@@ -423,11 +568,8 @@ def main():
 
     args = parser.parse_args()
 
-    # Initialize cookies to reduce 403/empty responses.
-    try:
-        http_get("https://www.douyin.com/", timeout=args.timeout)
-    except Exception:
-        pass
+    # Register ttwid up front so iesdouyin.com returns videoInfoRes in SSR.
+    register_ttwid(timeout=min(args.timeout, 15))
 
     raw_url = find_first_url(args.share_text)
     if not raw_url:
@@ -445,26 +587,67 @@ def main():
 
     video_urls = []
     title = None
+    filter_info = None
+    is_image_note = False
 
-    # Try parsing HTML from the resolved page and fallback pages
-    for page in build_candidate_pages(aweme_id, resolved_url):
-        try:
-            _, _, _, data = http_get(page, timeout=args.timeout, headers={"Referer": "https://www.douyin.com/"})
-            html_text = data.decode("utf-8", "ignore")
-        except Exception:
-            continue
+    # Check initial_html first in case it already has videoInfoRes.
+    init_info = inspect_page_html(initial_html)
+    if init_info["title"]:
+        title = init_info["title"]
+    if init_info["video_urls"]:
+        video_urls = init_info["video_urls"]
+    elif init_info["filter_info"]:
+        filter_info = init_info["filter_info"]
+    elif init_info["is_image_note"]:
+        is_image_note = True
 
-        if args.debug:
-            safe_name = re.sub(r"[^a-zA-Z0-9]+", "_", page).strip("_")
-            Path("debug").mkdir(exist_ok=True)
-            Path(f"debug/02_page_{safe_name}.html").write_text(html_text, encoding="utf-8", errors="ignore")
+    # Try parsing HTML from candidate pages if needed.
+    if not video_urls and not filter_info and not is_image_note:
+        for page in build_candidate_pages(aweme_id, resolved_url):
+            try:
+                if not SESSION_TTWID:
+                    register_ttwid(timeout=min(args.timeout, 15))
+                had_ttwid_before = bool(SESSION_TTWID)
+                _, _, _, data = http_get(page, timeout=args.timeout, headers={"Referer": "https://www.douyin.com/"})
+                html_text = data.decode("utf-8", "ignore")
+                info = inspect_page_html(html_text)
 
-        if not title:
-            title = extract_title_from_html(html_text)
-        urls = extract_video_urls_from_html(html_text)
-        if urls:
-            video_urls = urls
-            break
+                if not info["video_urls"] and not info["has_video_info_res"] and "iesdouyin.com" in page:
+                    if had_ttwid_before or not SESSION_TTWID:
+                        register_ttwid(timeout=min(args.timeout, 15), force=True)
+                    if SESSION_TTWID:
+                        _, _, _, data = http_get(
+                            page, timeout=args.timeout, headers={"Referer": "https://www.douyin.com/"}
+                        )
+                        html_text = data.decode("utf-8", "ignore")
+                        info = inspect_page_html(html_text)
+            except Exception:
+                continue
+
+            if args.debug:
+                safe_name = re.sub(r"[^a-zA-Z0-9]+", "_", page).strip("_")
+                Path("debug").mkdir(exist_ok=True)
+                Path(f"debug/02_page_{safe_name}.html").write_text(html_text, encoding="utf-8", errors="ignore")
+
+            if not title and info["title"]:
+                title = info["title"]
+            if info["video_urls"]:
+                video_urls = info["video_urls"]
+                break
+            if info["filter_info"]:
+                filter_info = info["filter_info"]
+                break
+            if info["is_image_note"]:
+                is_image_note = True
+                break
+
+    if filter_info and not video_urls:
+        print(f"Error: video unavailable on Douyin ({format_filter_error(filter_info)}).", file=sys.stderr)
+        return 3
+
+    if is_image_note and not video_urls:
+        print("Error: this Douyin link is an image/photo post (no video stream).", file=sys.stderr)
+        return 3
 
     # Fallback: try iteminfo API
     if not video_urls and aweme_id:
@@ -506,7 +689,7 @@ def main():
     except FileExistsError as exc:
         print(str(exc), file=sys.stderr)
         return 4
-    except (HTTPError, URLError, OSError) as exc:
+    except (HTTPError, URLError, OSError, RuntimeError) as exc:
         print(f"Download failed: {exc}", file=sys.stderr)
         return 5
 
